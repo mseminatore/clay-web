@@ -44,28 +44,28 @@ Model = Object clone {
         sql = "INSERT INTO " + _table + " (" + cols + ") VALUES (" + vals + ")"
         _db exec(sql)
         id = _db lastInsertId()
-        self find(id)
+        find(id)
     }
 
     // Find a record by id
     find(id) {
         rows = _db query("SELECT * FROM " + _table + " WHERE id = " + id toString())
         (rows size() == 0) ifTrue { nil } ifFalse {
-            self _wrap(rows at(0))
+            _wrap(rows at(0))
         }
     }
 
     // Get all records
     all() {
         rows = _db query("SELECT * FROM " + _table + " ORDER BY id")
-        rows map { |row| self _wrap(row) }
+        rows map { |row| _wrap(row) }
     }
 
     // Find records matching a condition
     where(col, val) {
         rows = _db query("SELECT * FROM " + _table +
             " WHERE " + col + " = '" + _db escape(val toString()) + "' ORDER BY id")
-        rows map { |row| self _wrap(row) }
+        rows map { |row| _wrap(row) }
     }
 
     // Count all records
