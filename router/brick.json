@@ -1,7 +1,7 @@
 {
   "name": "web/router",
   "version": "0.1.0",
-  "clay": ">=0.3.3",
+  "clay": ">=0.3.21",
   "description": "URL pattern matching with :param capture for Clay HTTP servers",
   "main": "src/main.clay"
 }
