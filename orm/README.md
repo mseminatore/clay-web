@@ -22,9 +22,12 @@ todos = Todo all()                  // Array of model instances
 todo = Todo find(1)                 // Single instance or nil
 done = Todo where("done", 1)        // Array matching condition
 
-// Access fields
-todo _data get("title")             // "Buy milk"
-todo _id                            // 1
+// Access and change fields
+todo get("title")                   // "Buy milk"
+todo id                             // 1
+todo set("done", 1)
+todo save                           // UPDATE
+todo destroy                        // DELETE
 
 // Count
 Todo count()                        // number of records
@@ -42,10 +45,20 @@ Todo count()                        // number of records
 | `all()` | SELECT all records, returns Array |
 | `where(col, val)` | SELECT with WHERE, returns Array |
 | `count()` | COUNT all records |
+| `update(id, dict)` | UPDATE the given columns of a record |
+| `delete(id)` | DELETE a record |
+
+An id must be an integer, or a String of digits (as it comes from a URL);
+anything else raises, so a request can't change the SQL.
 
 ### Model Instance
 
-Each instance has:
-- `_id` — the record's primary key
-- `_data` — Dict with column values
-- `_model` — reference to the Model for save/destroy
+| Method | Description |
+|--------|-------------|
+| `id` | The record's primary key |
+| `get(col)` | A column's value |
+| `set(col, val)` | Change a column's value (in memory until `save`) |
+| `save()` | UPDATE the record with its current values |
+| `destroy()` | DELETE the record |
+
+The row itself is in `_data` (a Dict), the Model in `_model`.

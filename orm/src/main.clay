@@ -9,9 +9,13 @@
 //   todo = Todo create(d)      // INSERT
 //   todos = Todo all()          // SELECT *
 //   todo = Todo find(1)         // SELECT WHERE id = ?
+//   todo get("title")           // a column's value
 //   todo set("done", 1)
 //   todo save()                 // UPDATE
 //   todo destroy()              // DELETE
+//
+// Values are escaped with Db escape; ids must be integers (or Strings of
+// digits, as they come from a URL), anything else raises.
 
 Model = Object clone {
     _db = nil
@@ -47,9 +51,17 @@ Model = Object clone {
         find(id)
     }
 
+    // An id for SQL: an integer, or a String of digits; anything else raises,
+    // so an id taken from a request can't change the statement
+    _idSql(id) {
+        (id isA(Number) && id isInteger) ifTrue { return id toString }
+        (id isA(String) && id isDigit) ifTrue { return id }
+        raise("Model: bad id '${id}' (an integer is expected)")
+    }
+
     // Find a record by id
     find(id) {
-        rows = _db query("SELECT * FROM " + _table + " WHERE id = " + id toString())
+        rows = _db query("SELECT * FROM " + _table + " WHERE id = " + _idSql(id))
         (rows size() == 0) ifTrue { nil } ifFalse {
             _wrap(rows at(0))
         }
@@ -76,7 +88,7 @@ Model = Object clone {
 
     // Delete a record by id
     delete(id) {
-        _db exec("DELETE FROM " + _table + " WHERE id = " + id toString())
+        _db exec("DELETE FROM " + _table + " WHERE id = " + _idSql(id))
     }
 
     // Update a record by id with a Dict of column values
@@ -90,17 +102,46 @@ Model = Object clone {
             }
         }
         (sets length() > 0) ifTrue {
-            _db exec("UPDATE " + _table + " SET " + sets + " WHERE id = " + id toString())
+            _db exec("UPDATE " + _table + " SET " + sets + " WHERE id = " + _idSql(id))
         }
     }
 
     // Wrap a row Dict into a model instance
     _wrap(row) {
-        inst = Object clone {}
+        inst = ModelRecord clone
         inst _model = self
         inst _data = row
         inst _id = row get("id")
-
         inst
+    }
+}
+
+// One row of a Model's table (what create, find, all and where return)
+ModelRecord = Object clone {
+    _model = nil
+    _data = nil     // the row: column name -> value
+    _id = nil
+
+    id() { _id }
+
+    // A column's value
+    get(col) { _data get(col) }
+
+    // Change a column's value; save writes it to the database
+    set(col, val) {
+        _data set(col, val)
+        self
+    }
+
+    // Write the model's columns back to the row
+    save() {
+        _model update(_id, _data)
+        self
+    }
+
+    // Delete the row
+    destroy() {
+        _model delete(_id)
+        nil
     }
 }
