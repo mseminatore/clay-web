@@ -14,11 +14,9 @@ HttpServer = Object clone {
     _routes = nil
     _logging = false
 
-    new(port) {
-        s = self clone
-        s _port = port
-        s _routes = Array new()
-        s
+    init(port) {
+        self _port = port
+        self _routes = []
     }
 
     logging(on) {
@@ -84,7 +82,7 @@ HttpServer = Object clone {
     }
 
     formData(req) {
-        Http parseForm(req body())
+        Http parseForm(req body)
     }
 
     // Start the server (blocking)
@@ -92,10 +90,10 @@ HttpServer = Object clone {
         routes = _routes
         log = _logging
         Http serve(_port, { |req|
-            method = req method()
-            path = req path()
+            method = req method
+            path = req path
             (log == true) ifTrue {
-                (method + " " + path) println()
+                (method + " " + path) println
             }
             matched = nil
             pathSegs = path split("/")
@@ -103,19 +101,19 @@ HttpServer = Object clone {
             routes each { |route|
                 (matched == nil && route _method == method) ifTrue {
                     patSegs = route _path split("/")
-                    (patSegs size() == pathSegs size()) ifTrue {
-                        params = Dict clone
+                    (patSegs size == pathSegs size) ifTrue {
+                        params = #{}
                         ok = 1
                         idx = 0
                         patSegs each { |seg|
                             (ok == 1) ifTrue {
                                 actual = pathSegs at(idx)
-                                (seg length() > 0 && seg at(0) == ":") ifTrue {
-                                    params set(seg slice(1, seg length()), actual)
+                                (seg length > 0 && seg at(0) == ":") ifTrue {
+                                    params set(seg slice(1, seg length), actual)
                                 } ifFalse {
                                     (seg != actual) ifTrue { ok = 0 }
                                 }
-                                idx = idx + 1
+                                idx += 1
                             }
                         }
                         (ok == 1) ifTrue {

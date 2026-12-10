@@ -12,11 +12,7 @@
 Router = Object clone {
     _routes = nil
 
-    new() {
-        r = self clone
-        r _routes = []
-        r
-    }
+    init() { self _routes = [] }
 
     // Routes are kept as Dicts: a Dict hands back the handler block itself,
     // where reading it from an object's slot would run it
