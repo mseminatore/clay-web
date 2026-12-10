@@ -6,17 +6,23 @@
 //   server = HttpServer new(8080)
 //   server logging(true)
 //   server get("/", { |req| server html(200, "<h1>Hello!</h1>") })
-//   server get("/api/time", { |req| server json(200, Date now() toString()) })
-//   server start()
+//   server get("/users/:id", { |req| server text(200, "user ${req params get("id")}") })
+//   server start
+//
+// Routes are matched by web/router: literal segments exactly, :name segments
+// capture their text into req params. The first route that fits handles the
+// request; a handler that returns nil, or a request no route fits, gets a 404.
+
+import("web/router")
 
 HttpServer = Object clone {
     _port = 8080
-    _routes = nil
+    _router = nil
     _logging = false
 
     init(port) {
         self _port = port
-        self _routes = []
+        self _router = Router new
     }
 
     logging(on) {
@@ -24,41 +30,19 @@ HttpServer = Object clone {
         self
     }
 
-    get(path, handler) {
-        route = Object clone {}
-        route _method = "GET"
-        route _path = path
-        route _handler = handler
-        _routes push(route)
+    // A handler for method (any HTTP method) and a path pattern
+    route(method, path, handler) {
+        _router add(method, path, handler)
         self
     }
 
-    post(path, handler) {
-        route = Object clone {}
-        route _method = "POST"
-        route _path = path
-        route _handler = handler
-        _routes push(route)
-        self
-    }
+    get(path, handler) { route("GET", path, handler) }
 
-    put(path, handler) {
-        route = Object clone {}
-        route _method = "PUT"
-        route _path = path
-        route _handler = handler
-        _routes push(route)
-        self
-    }
+    post(path, handler) { route("POST", path, handler) }
 
-    delete(path, handler) {
-        route = Object clone {}
-        route _method = "DELETE"
-        route _path = path
-        route _handler = handler
-        _routes push(route)
-        self
-    }
+    put(path, handler) { route("PUT", path, handler) }
+
+    delete(path, handler) { route("DELETE", path, handler) }
 
     // Response helpers
     text(status, body) {
@@ -85,46 +69,20 @@ HttpServer = Object clone {
         Http parseForm(req body)
     }
 
+    // The response to one request: the matching route's handler is called
+    // with req (its :params set), otherwise a 404
+    handle(req) {
+        (_logging == true) ifTrue { "${req method} ${req path}" println }
+        m = _router match(req method, req path)
+        (m == nil) ifTrue { return Http response(404, "Not Found") }
+        req _params = m get("params")
+        handler = m get("handler")
+        handler(req) ?? Http response(404, "Not Found")
+    }
+
     // Start the server (blocking)
     start() {
-        routes = _routes
-        log = _logging
-        Http serve(_port, { |req|
-            method = req method
-            path = req path
-            (log == true) ifTrue {
-                (method + " " + path) println
-            }
-            matched = nil
-            pathSegs = path split("/")
-
-            routes each { |route|
-                (matched == nil && route _method == method) ifTrue {
-                    patSegs = route _path split("/")
-                    (patSegs size == pathSegs size) ifTrue {
-                        params = #{}
-                        ok = 1
-                        idx = 0
-                        patSegs each { |seg|
-                            (ok == 1) ifTrue {
-                                actual = pathSegs at(idx)
-                                (seg length > 0 && seg at(0) == ":") ifTrue {
-                                    params set(seg slice(1, seg length), actual)
-                                } ifFalse {
-                                    (seg != actual) ifTrue { ok = 0 }
-                                }
-                                idx += 1
-                            }
-                        }
-                        (ok == 1) ifTrue {
-                            req _params = params
-                            matched = route _handler(req)
-                        }
-                    }
-                }
-            }
-
-            matched ?? Http response(404, "Not Found")
-        })
+        server = self
+        Http serve(_port, { |req| server handle(req) })
     }
 }

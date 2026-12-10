@@ -3,5 +3,8 @@
   "version": "0.1.0",
   "clay": ">=0.3.21",
   "description": "Simple HTTP server with routing for Clay",
-  "main": "src/main.clay"
+  "main": "src/main.clay",
+  "deps": {
+    "web/router": "github.com/mseminatore/clay-web/router"
+  }
 }

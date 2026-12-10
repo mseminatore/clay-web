@@ -18,12 +18,21 @@ server get("/api/greet", { |req|
 })
 
 server post("/api/data", { |req|
-    body = req body()
-    server text(201, "Received: " + body)
+    server text(201, "Received: " + req body)
 })
 
-server start()
+// :name segments are captured into req params
+server get("/users/:id", { |req|
+    server text(200, "user " + req params get("id"))
+})
+
+server start
 ```
+
+Routes are matched by [web/router](../router/) in the order they were added:
+literal segments must be equal, `:name` segments capture their text. The first
+route that fits handles the request. A request no route fits, or one whose
+handler returns `nil`, gets a 404.
 
 ## API
 
@@ -36,6 +45,9 @@ server start()
 | `post(path, handler)` | Register POST route |
 | `put(path, handler)` | Register PUT route |
 | `delete(path, handler)` | Register DELETE route |
+| `route(method, path, handler)` | Register a route for any HTTP method |
+| `logging(on)` | Print each request's method and path |
+| `handle(req)` | The response for one request (what `start` calls for each request; useful in tests) |
 | `start()` | Start listening (blocking) |
 
 ### Response Helpers
@@ -58,6 +70,7 @@ The handler receives a request object with:
 | `path()` | Request path |
 | `query()` | Query string (after `?`) |
 | `body()` | Request body |
+| `params()` | Dict of the route's `:name` values |
 
 ### Low-level API
 
