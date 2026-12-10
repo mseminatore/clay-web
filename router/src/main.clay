@@ -14,54 +14,41 @@ Router = Object clone {
 
     new() {
         r = self clone
-        r _routes = Array new()
+        r _routes = []
         r
     }
 
+    // Routes are kept as Dicts: a Dict hands back the handler block itself,
+    // where reading it from an object's slot would run it
     add(method, pattern, handler) {
-        route = Object clone {}
-        route _method = method
-        route _pattern = pattern
-        route _handler = handler
-        // Pre-parse pattern into segments
-        route _segments = pattern split("/")
-        _routes push(route)
+        _routes push(#{method: method, segments: pattern split("/"), handler: handler})
         self
     }
 
+    // The first route for method whose pattern fits path: a Dict with the
+    // handler and the :param values (Strings), or nil
     match(method, path) {
         segments = path split("/")
-        result = nil
-
         _routes each { |route|
-            (result == nil && route _method == method) ifTrue {
-                pat = route _segments
-                (pat size() == segments size()) ifTrue {
-                    params = Dict clone
-                    matched = 1
-                    i = 0
-                    pat each { |seg|
-                        (matched == 1) ifTrue {
-                            actual = segments at(i)
-                            (seg length() > 0 && seg at(0) == ":") ifTrue {
-                                // Param segment — capture value
-                                key = seg slice(1, seg length())
-                                params set(key, actual)
-                            } ifFalse {
-                                // Literal segment — must match exactly
-                                (seg != actual) ifTrue {
-                                    matched = 0
-                                }
-                            }
-                            i = i + 1
-                        }
-                    }
-                    (matched == 1) ifTrue {
-                        result = #{handler: route _handler, params: params}
-                    }
-                }
+            (route get("method") == method) ifTrue {
+                params = _params(route get("segments"), segments)
+                (params != nil) ifTrue { return #{handler: route get("handler"), params: params} }
             }
         }
-        result
+        nil
+    }
+
+    // The :param values if every segment fits (a literal one exactly), or nil
+    _params(pattern, segments) {
+        (pattern size == segments size) ifFalse { return nil }
+        params = #{}
+        fits = pattern all { |seg, i|
+            actual = segments at(i)
+            (seg startsWith(":")) ifTrue {
+                params set(seg removePrefix(":"), actual)
+                true
+            } ifFalse { seg == actual }
+        }
+        fits ifTrue { params } ifFalse { nil }
     }
 }
