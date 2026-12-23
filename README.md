@@ -1,7 +1,7 @@
 # web
 
 Web bricks for [Clay](https://github.com/mseminatore/clay): an HTTP server with routing, URL
-pattern matching and an ActiveRecord-style ORM. They build on Clay's built-in `Http` and `Db`
+pattern matching, an ActiveRecord-style ORM and an HTML template engine. They build on Clay's built-in `Http` and `Db`
 prototypes.
 
 ## Installation
@@ -33,8 +33,9 @@ import("web/router")
 | [http-server](http-server/) | `HttpServer`: routes with `:param` patterns, text/html/json/redirect responses |
 | [router](router/) | `Router`: URL pattern matching with `:param` capture |
 | [orm](orm/) | `Model`: ActiveRecord-style ORM over SQLite (`Db`) |
+| [template](template/) | `TemplateEngine`: Jinja/Django-style HTML templates with auto-escaping, filters, `if`/`for`, `include` and `extends`/`block` |
 
-These were part of [clay-stdlib](https://github.com/mseminatore/clay-stdlib) until they moved here;
+http-server, router and orm were part of [clay-stdlib](https://github.com/mseminatore/clay-stdlib) until they moved here;
 `import("stdlib/router")` is now `import("web/router")`.
 
 ## License

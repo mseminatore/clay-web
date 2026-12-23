@@ -1,0 +1,7 @@
+{
+  "name": "web/template",
+  "version": "0.1.0",
+  "clay": ">=0.3.21",
+  "description": "Jinja/Django-style HTML template engine: escaping, filters, if/for, include, extends/block",
+  "main": "src/main.clay"
+}

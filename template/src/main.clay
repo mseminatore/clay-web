@@ -1,0 +1,1228 @@
+// web/template -- a Jinja/Django-style template engine for HTML pages
+//
+// Usage:
+//   import("web/template")
+//
+//   views = TemplateEngine new("views")      // templates are files under views/
+//   views render("todos.html", #{title: "Todos", todos: items})
+//
+//   engine = TemplateEngine new              // or kept in memory
+//   engine add("hello", "Hello, {{ name|capitalize }}!")
+//   engine render("hello", #{name: "world"})  // "Hello, World!"
+//
+// Syntax:
+//   {{ expr }}                  output, HTML-escaped unless the value is safe
+//   {{ expr|filter(args) }}     filters, chained left to right
+//   {% if c %}..{% elif c %}..{% else %}..{% endif %}
+//   {% for x in xs %}..{% empty %}..{% endfor %}   (also: for k, v in dict)
+//   {% set x = expr %}
+//   {% include "name" %}
+//   {% extends "name" %}  {% block name %}..{% endblock %}  {{ block.super }}
+//   {% raw %}..{% endraw %}     {# comment #}
+//   {%- / -%} {{- / -}}         trim the whitespace before / after a tag
+//
+// Every error a template causes is a RuntimeError whose message starts with
+// "TemplateError: <template>:<line>:".
+
+// -- Values ------------------------------------------------------------------
+
+// Text that is already HTML: output as it is, never escaped again
+TplSafe = Object clone {
+    text = ""
+    init(t) { self text = t }
+    toString() { text }
+}
+
+// What a scope lookup gives for a name no scope has
+TplMissing = Object clone {}
+
+TplUtil = Object clone {
+    escape(s) {
+        s = (s replace("&", "&amp;")) replace("<", "&lt;")
+        s = (s replace(">", "&gt;")) replace("\"", "&quot;")
+        s replace("'", "&#39;")
+    }
+
+    isSafe(v) { (v != nil) && v isA(TplSafe) }
+
+    // The text a value prints as: nil prints nothing
+    str(v) {
+        (v == nil) ifTrue { return "" }
+        (v type == "String") ifTrue { return v }
+        isSafe(v) ifTrue { return v text }
+        v toString
+    }
+
+    // A safe value's text, any other value as it is (for comparing)
+    plain(v) { isSafe(v) ifTrue { v text } ifFalse { v } }
+
+    // Keeps a string safe when the value it was made from was
+    keep(from, s) { isSafe(from) ifTrue { TplSafe new(s) } ifFalse { s } }
+
+    // Template truth: nil, false, 0 and empty strings and collections are false
+    truthy(v) {
+        (v == nil) ifTrue { return false }
+        t = v type
+        (t == "Boolean") ifTrue { return v }
+        (t == "Number") ifTrue { return v != 0 }
+        (t == "String") ifTrue { return v length > 0 }
+        (t == "Array" || t == "Dict") ifTrue { return v size > 0 }
+        isSafe(v) ifTrue { return v text length > 0 }
+        true
+    }
+
+    // obj.key: a Dict's entry, an Array's or String's element, an object's
+    // slot (not one starting with "_"), or what the object's get(key) gives
+    attr(obj, key) {
+        (obj == nil) ifTrue { return nil }
+        t = obj type
+        (t == "Dict") ifTrue { return obj get(key) }
+        (key type == "Number") ifTrue {
+            (t == "Array") ifTrue { return obj at(key) }
+            (t == "String") ifTrue { return obj at(key) }
+            return nil
+        }
+        (t == "Array" || t == "String" || t == "Number" || t == "Boolean" || t == "Block") ifTrue { return nil }
+        (key startsWith("_")) ifTrue { return nil }
+        (obj hasSlot(key)) ifTrue { return obj getSlot(key) }
+        (obj respondsTo("get")) ifTrue { return obj get(key) }
+        nil
+    }
+
+    contains(coll, item) {
+        (coll == nil) ifTrue { return false }
+        t = coll type
+        (t == "Dict") ifTrue { return coll has(plain(item)) }
+        (t == "Array") ifTrue { return coll contains(plain(item)) }
+        str(coll) contains(str(item))
+    }
+
+    // What a for loop goes through: an Array of values, or of [key, value]
+    // pairs for a Dict when the loop names two variables
+    items(seq, pairs) {
+        (seq == nil) ifTrue { return [] }
+        t = seq type
+        (t == "Array") ifTrue { return seq }
+        (t == "Dict") ifTrue { return pairs ifTrue { seq entries } ifFalse { seq keys } }
+        (t == "String") ifTrue { return seq chars }
+        (t == "Number" || t == "Boolean") ifTrue { raise("cannot loop over a ${t}") }
+        list = []
+        seq each { |x| list push(x) }
+        list
+    }
+
+    run(nodes, st, scope) { nodes each { |n| n render(st, scope) } }
+
+    urlencode(s) {
+        out = []
+        n = s length
+        n times { |i|
+            c = s byteAt(i)
+            ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+            ok ifTrue { out push(s slice(i, i + 1)) } ifFalse {
+                out push("%" + (c toString(16) upper padLeft(2, "0")))
+            }
+        }
+        out join("")
+    }
+
+    // The first n bytes of s, cut back to a whole UTF-8 character
+    truncate(s, n, ending) {
+        (s length <= n) ifTrue { return s }
+        k = n
+        { k > 0 && ((s byteAt(k)) & 0xC0) == 0x80 } whileTrue { k -= 1 }
+        s slice(0, k) + ending
+    }
+
+    pluralize(n, suffix) {
+        [one, many] = (suffix contains(",")) ifTrue { suffix split(",") } ifFalse { ["", suffix] }
+        (plain(n) == 1) ifTrue { one } ifFalse { many }
+    }
+
+    toInt(v) {
+        v = plain(v)
+        (v == nil) ifTrue { return 0 }
+        (v type == "Number") ifTrue { return v toInt }
+        try { v toString trim toInt } catch { |e| 0 }
+    }
+
+    toFloat(v) {
+        v = plain(v)
+        (v == nil) ifTrue { return 0.0 }
+        (v type == "Number") ifTrue { return v toFloat }
+        try { v toString trim toFloat } catch { |e| 0.0 }
+    }
+
+    join(list, sep) {
+        list = list ?? []
+        text = (list map { |x| str(x) }) join(str(sep))
+        allSafe = list all { |x| isSafe(x) }
+        (allSafe && list size > 0) ifTrue { TplSafe new(text) } ifFalse { text }
+    }
+
+    length(v) {
+        (v == nil) ifTrue { return 0 }
+        t = v type
+        (t == "String") ifTrue { return v length }
+        (t == "Array" || t == "Dict") ifTrue { return v size }
+        isSafe(v) ifTrue { return v text length }
+        str(v) length
+    }
+
+    sort(list, key) {
+        (key == nil) ifTrue { return list sort }
+        list sortBy { |x| attr(x, key) }
+    }
+
+    nl2br(v) {
+        text = isSafe(v) ifTrue { v text } ifFalse { escape(str(v)) }
+        TplSafe new(text replace("\n", "<br>\n"))
+    }
+}
+
+// The built-in filters: each block gets the value, then the filter's arguments
+TplFilters = #{
+    escape: { |v| TplUtil isSafe(v) ifTrue { v } ifFalse { TplSafe new(TplUtil escape(TplUtil str(v))) } },
+    e: { |v| TplUtil isSafe(v) ifTrue { v } ifFalse { TplSafe new(TplUtil escape(TplUtil str(v))) } },
+    safe: { |v| TplUtil isSafe(v) ifTrue { v } ifFalse { TplSafe new(TplUtil str(v)) } },
+    upper: { |v| TplUtil keep(v, TplUtil str(v) upper) },
+    lower: { |v| TplUtil keep(v, TplUtil str(v) lower) },
+    capitalize: { |v| TplUtil keep(v, TplUtil str(v) capitalize) },
+    title: { |v| TplUtil keep(v, ((TplUtil str(v) split(" ")) map { |w| w capitalize }) join(" ")) },
+    trim: { |v| TplUtil keep(v, TplUtil str(v) trim) },
+    replace: { |v, a, b| TplUtil keep(v, TplUtil str(v) replace(TplUtil str(a), TplUtil str(b))) },
+    truncate: { |v, n, ending| TplUtil keep(v, TplUtil truncate(TplUtil str(v), n ?? 255, ending ?? "...")) },
+    length: { |v| TplUtil length(v) },
+    count: { |v| TplUtil length(v) },
+    default: { |v, d, falsy| ((v == nil) || (falsy == true && !TplUtil truthy(v))) ifTrue { d } ifFalse { v } },
+    d: { |v, d, falsy| ((v == nil) || (falsy == true && !TplUtil truthy(v))) ifTrue { d } ifFalse { v } },
+    join: { |v, sep| TplUtil join(v, sep ?? "") },
+    first: { |v| (v == nil || TplUtil length(v) == 0) ifTrue { nil } ifFalse { v at(0) } },
+    last: { |v| (v == nil || TplUtil length(v) == 0) ifTrue { nil } ifFalse { v at(TplUtil length(v) - 1) } },
+    reverse: { |v| (v == nil) ifTrue { nil } ifFalse { v reverse } },
+    sort: { |v, key| (v == nil) ifTrue { [] } ifFalse { TplUtil sort(v, key) } },
+    sum: { |v| (v == nil || v size == 0) ifTrue { 0 } ifFalse { v sum } },
+    min: { |v| (v == nil || v size == 0) ifTrue { nil } ifFalse { v min } },
+    max: { |v| (v == nil || v size == 0) ifTrue { nil } ifFalse { v max } },
+    int: { |v| TplUtil toInt(v) },
+    float: { |v| TplUtil toFloat(v) },
+    string: { |v| TplUtil str(v) },
+    abs: { |v| TplUtil plain(v) abs },
+    round: { |v, places| ((places ?? 0) == 0) ifTrue { TplUtil toFloat(v) round } ifFalse { TplUtil toFloat(v) toFixed(places) } },
+    urlencode: { |v| TplUtil urlencode(TplUtil str(v)) },
+    nl2br: { |v| TplUtil nl2br(v) },
+    pluralize: { |v, suffix| TplUtil pluralize(v, TplUtil str(suffix ?? "s")) }
+}
+
+// -- Scopes and render state -------------------------------------------------
+
+TplScope = Object clone {
+    vars = nil      // a Dict
+    up = nil        // the enclosing scope
+
+    init(vars, up) {
+        self vars = vars
+        self up = up
+    }
+
+    lookup(key) {
+        s = self
+        { s != nil } whileTrue {
+            (s vars has(key)) ifTrue { return s vars get(key) }
+            s = s up
+        }
+        TplMissing
+    }
+}
+
+TplState = Object clone {
+    engine = nil
+    out = nil       // Array of output strings
+    blocks = nil    // block name -> Array of TplBlock, most derived first
+    name = ""       // the template being rendered, for errors
+    line = 0
+    depth = 0
+
+    init(engine) {
+        self engine = engine
+        self out = []
+        self blocks = #{}
+    }
+
+    fail(msg) { raise("TemplateError: ${name}:${line}: ${msg}") }
+}
+
+// -- Expression nodes --------------------------------------------------------
+
+TplLit = Object clone {
+    val = nil
+    init(v) { self val = v }
+    eval(st, scope) { val }
+}
+
+TplVar = Object clone {
+    key = ""
+    init(k) { self key = k }
+    eval(st, scope) {
+        v = scope lookup(key)
+        (v == TplMissing) ifFalse { return v }
+        (st engine strict) ifTrue { st fail("'${key}' is undefined") }
+        nil
+    }
+}
+
+TplAttr = Object clone {
+    target = nil
+    key = nil       // an expression
+    init(t, k) {
+        self target = t
+        self key = k
+    }
+    eval(st, scope) { TplUtil attr(target eval(st, scope), TplUtil plain(key eval(st, scope))) }
+}
+
+TplList = Object clone {
+    elems = nil
+    init(e) { self elems = e }
+    eval(st, scope) { elems map { |x| x eval(st, scope) } }
+}
+
+TplNot = Object clone {
+    operand = nil
+    init(e) { self operand = e }
+    eval(st, scope) { !(TplUtil truthy(operand eval(st, scope))) }
+}
+
+TplNeg = Object clone {
+    operand = nil
+    init(e) { self operand = e }
+    eval(st, scope) { 0 - TplUtil plain(operand eval(st, scope)) }
+}
+
+TplBin = Object clone {
+    op = ""
+    left = nil
+    right = nil
+    init(op, l, r) {
+        self op = op
+        self left = l
+        self right = r
+    }
+    eval(st, scope) {
+        a = left eval(st, scope)
+        (op == "and") ifTrue { return TplUtil truthy(a) ifTrue { right eval(st, scope) } ifFalse { a } }
+        (op == "or") ifTrue { return TplUtil truthy(a) ifTrue { a } ifFalse { right eval(st, scope) } }
+        b = right eval(st, scope)
+        (op == "~") ifTrue { return TplUtil str(a) + TplUtil str(b) }
+        (op == "in") ifTrue { return TplUtil contains(b, a) }
+        (op == "not in") ifTrue { return !(TplUtil contains(b, a)) }
+        a = TplUtil plain(a)
+        b = TplUtil plain(b)
+        (op == "==") ifTrue { return a == b }
+        (op == "!=") ifTrue { return !(a == b) }
+        (a == nil || b == nil) ifTrue { st fail("'${op}' with nil") }
+        (op == "+") ifTrue { return a + b }
+        (op == "-") ifTrue { return a - b }
+        (op == "*") ifTrue { return a * b }
+        (op == "/") ifTrue { return a / b }
+        (op == "%") ifTrue { return a % b }
+        (op == "<") ifTrue { return a < b }
+        (op == ">") ifTrue { return a > b }
+        (op == "<=") ifTrue { return a <= b }
+        (op == ">=") ifTrue { return a >= b }
+        st fail("unknown operator '${op}'")
+    }
+}
+
+TplFilter = Object clone {
+    target = nil
+    fname = ""
+    fargs = nil     // Array of expressions
+    init(t, n, a) {
+        self target = t
+        self fname = n
+        self fargs = a
+    }
+    eval(st, scope) {
+        v = target eval(st, scope)
+        a = fargs map { |x| x eval(st, scope) }
+        f = st engine _filters get(fname)
+        f(v, a at(0), a at(1), a at(2), a at(3))
+    }
+}
+
+// -- Statement nodes ---------------------------------------------------------
+
+TplText = Object clone {
+    text = ""
+    init(t) { self text = t }
+    render(st, scope) { st out push(text) }
+}
+
+TplOutput = Object clone {
+    expr = nil
+    line = 0
+    init(e, l) {
+        self expr = e
+        self line = l
+    }
+    render(st, scope) {
+        st line = line
+        v = expr eval(st, scope)
+        TplUtil isSafe(v) ifTrue { st out push(v text); return nil }
+        s = TplUtil str(v)
+        (st engine autoescape) ifTrue { s = TplUtil escape(s) }
+        st out push(s)
+    }
+}
+
+TplIf = Object clone {
+    branches = nil  // Array of [condition, nodes]
+    otherwise = nil // nodes, or nil
+    line = 0
+    init(b, o, l) {
+        self branches = b
+        self otherwise = o
+        self line = l
+    }
+    render(st, scope) {
+        st line = line
+        branches each { |br|
+            (TplUtil truthy(br at(0) eval(st, scope))) ifTrue {
+                TplUtil run(br at(1), st, scope)
+                return nil
+            }
+        }
+        (otherwise != nil) ifTrue { TplUtil run(otherwise, st, scope) }
+    }
+}
+
+TplFor = Object clone {
+    first = ""      // the loop variable, or the key's with two
+    second = nil    // the value's variable, or nil
+    seq = nil
+    body = nil
+    emptyBody = nil
+    line = 0
+    init(a, b, s, bd, eb, l) {
+        self first = a
+        self second = b
+        self seq = s
+        self body = bd
+        self emptyBody = eb
+        self line = l
+    }
+    render(st, scope) {
+        st line = line
+        list = TplUtil items(seq eval(st, scope), second != nil)
+        (list size == 0) ifTrue {
+            (emptyBody != nil) ifTrue { TplUtil run(emptyBody, st, scope) }
+            return nil
+        }
+        n = list size
+        outer = scope lookup("loop")
+        (outer == TplMissing) ifTrue { outer = nil }
+        list each { |item, k|
+            vars = #{}
+            (second != nil) ifTrue {
+                vars set(first, TplUtil attr(item, 0))
+                vars set(second, TplUtil attr(item, 1))
+            } ifFalse {
+                vars set(first, item)
+            }
+            vars set("loop", #{index: k + 1, index0: k, revindex: n - k, revindex0: n - k - 1, first: k == 0, last: k == n - 1, length: n, parent: outer})
+            TplUtil run(body, st, TplScope new(vars, scope))
+        }
+    }
+}
+
+TplSet = Object clone {
+    target = ""
+    expr = nil
+    line = 0
+    init(t, e, l) {
+        self target = t
+        self expr = e
+        self line = l
+    }
+    render(st, scope) {
+        st line = line
+        scope vars set(target, expr eval(st, scope))
+    }
+}
+
+TplInclude = Object clone {
+    expr = nil
+    line = 0
+    init(e, l) {
+        self expr = e
+        self line = l
+    }
+    render(st, scope) {
+        st line = line
+        tpl = st engine load(TplUtil str(expr eval(st, scope)))
+        st engine _renderInto(tpl, st, scope)
+    }
+}
+
+// What `block` is inside a {% block %}: block.super renders the block it
+// overrides
+TplSuper = Object clone {
+    chain = nil
+    idx = 0
+    st = nil
+    scope = nil
+    init(c, i, s, sc) {
+        self chain = c
+        self idx = i
+        self st = s
+        self scope = sc
+    }
+    get(key) {
+        (key == "super") ifFalse { return nil }
+        (idx >= chain size) ifTrue { return TplSafe new("") }
+        saved = st out
+        st out = []
+        chain at(idx) renderChain(chain, idx, st, scope)
+        text = st out join("")
+        st out = saved
+        TplSafe new(text)
+    }
+}
+
+TplBlock = Object clone {
+    bname = ""
+    body = nil
+    init(n, b) {
+        self bname = n
+        self body = b
+    }
+    render(st, scope) {
+        chain = st blocks get(bname) ?? [self]
+        chain at(0) renderChain(chain, 0, st, scope)
+    }
+    renderChain(chain, i, st, scope) {
+        TplUtil run(body, st, TplScope new(#{block: TplSuper new(chain, i + 1, st, scope)}, scope))
+    }
+}
+
+// A compiled template
+TplTemplate = Object clone {
+    name = ""
+    engine = nil
+    body = nil          // nodes
+    blocks = nil        // block name -> TplBlock
+    extendsExpr = nil   // the parent's name, an expression, or nil
+    mtime = nil
+    render(data = nil) { engine _render(self, data) }
+}
+
+// -- Lexing ------------------------------------------------------------------
+
+TplLexer = Object clone {
+    // The template's tokens: Dicts of kind ("text", "var", "tag" or
+    // "comment"), text, line, and whether a "-" asks to trim the
+    // whitespace before (ltrim) or after (rtrim) a tag
+    tokens(src, tname, trimBlocks) {
+        toks = []
+        pos = 0
+        ln = 1
+        n = src length
+        { pos < n } whileTrue {
+            rest = src slice(pos)
+            i = _nextOpen(rest)
+            (i < 0) ifTrue {
+                toks push(#{kind: "text", text: rest, line: ln})
+                break
+            }
+            (i > 0) ifTrue {
+                t = rest slice(0, i)
+                toks push(#{kind: "text", text: t, line: ln})
+                ln += t count("\n")
+            }
+            opener = rest slice(i, i + 2)
+            j = 0
+            body = ""
+            (opener == "{#") ifTrue {
+                j = rest slice(i + 2) indexOf("#}")
+                (j < 0) ifTrue { _fail(tname, ln, "unclosed comment") }
+                j += i + 2
+                body = rest slice(i + 2, j)
+                toks push(#{kind: "comment", text: "", line: ln, ltrim: body startsWith("-"), rtrim: body endsWith("-")})
+            } ifFalse {
+                closer = (opener == "{{") ifTrue { "}}" } ifFalse { "%}" }
+                j = _closeAt(rest, i + 2, closer)
+                (j < 0) ifTrue { _fail(tname, ln, "unclosed '${opener}'") }
+                body = rest slice(i + 2, j)
+                lt = body startsWith("-")
+                rt = body endsWith("-")
+                lt ifTrue { body = body slice(1) }
+                (rt && body length > 0) ifTrue { body = body slice(0, body length - 1) }
+                kind = (opener == "{{") ifTrue { "var" } ifFalse { "tag" }
+                toks push(#{kind: kind, text: body trim, line: ln, ltrim: lt, rtrim: rt})
+            }
+            ln += (rest slice(i, j + 2)) count("\n")
+            pos += j + 2
+            // {% raw %}: everything up to {% endraw %} is text
+            last = toks last
+            (last get("kind") == "tag" && last get("text") == "raw") ifTrue {
+                found = _findEndraw(src, pos)
+                (found == nil) ifTrue { _fail(tname, last get("line"), "unclosed {% raw %}") }
+                raw = src slice(pos, found at(0))
+                toks push(#{kind: "text", text: raw, line: ln})
+                ln += raw count("\n")
+                endTag = src slice(found at(0), found at(1))
+                toks push(#{kind: "tag", text: "endraw", line: ln, ltrim: endTag startsWith("{%-"), rtrim: endTag endsWith("-%}")})
+                ln += endTag count("\n")
+                pos = found at(1)
+            }
+        }
+        _trim(toks, trimBlocks)
+        toks
+    }
+
+    _nextOpen(s) {
+        best = -1
+        ["{{", "{%", "{#"] each { |o|
+            k = s indexOf(o)
+            (k >= 0 && (best < 0 || k < best)) ifTrue { best = k }
+        }
+        best
+    }
+
+    // Where closer ends the tag whose body starts at from, outside quotes
+    _closeAt(s, from, closer) {
+        n = s length
+        k = from
+        quote = 0
+        first = closer byteAt(0)
+        { k < n } whileTrue {
+            c = s byteAt(k)
+            (quote != 0) ifTrue {
+                (c == '\\') ifTrue { k += 1 } ifFalse { (c == quote) ifTrue { quote = 0 } }
+            } ifFalse {
+                (c == '"' || c == '\'') ifTrue { quote = c } ifFalse {
+                    (c == first && k + 1 < n && s byteAt(k + 1) == '}') ifTrue { return k }
+                }
+            }
+            k += 1
+        }
+        -1
+    }
+
+    // [start, end] of the first {% endraw %} at or after pos, or nil
+    _findEndraw(src, pos) {
+        p = pos
+        { true } whileTrue {
+            k = src slice(p) indexOf("{%")
+            (k < 0) ifTrue { return nil }
+            start = p + k
+            j = _closeAt(src, start + 2, "%}")
+            (j < 0) ifTrue { return nil }
+            body = src slice(start + 2, j)
+            (body startsWith("-")) ifTrue { body = body slice(1) }
+            (body endsWith("-")) ifTrue { body = body slice(0, body length - 1) }
+            (body trim == "endraw") ifTrue { return [start, j + 2] }
+            p = start + 2
+        }
+    }
+
+    // Whitespace control: "-" markers, and with trimBlocks the indentation
+    // before and the newline after a {% %} or {# #} tag on a line of its own
+    _trim(toks, trimBlocks) {
+        n = toks size
+        toks each { |t, k|
+            (t get("kind") == "text") ifTrue { continue }
+            prev = (k > 0) ifTrue { toks at(k - 1) } ifFalse { nil }
+            nxt = (k + 1 < n) ifTrue { toks at(k + 1) } ifFalse { nil }
+            (prev != nil && prev get("kind") != "text") ifTrue { prev = nil }
+            (nxt != nil && nxt get("kind") != "text") ifTrue { nxt = nil }
+            (t get("ltrim") && prev != nil) ifTrue { prev set("text", prev get("text") trimRight) }
+            (t get("rtrim") && nxt != nil) ifTrue { nxt set("text", nxt get("text") trimLeft) }
+            (trimBlocks && t get("kind") != "var") ifTrue {
+                (prev != nil) ifTrue {
+                    s = prev get("text")
+                    nl = s lastIndexOf("\n")
+                    tail = s slice(nl + 1)
+                    ((nl >= 0 || k == 1) && (tail trim isEmpty)) ifTrue { prev set("text", s slice(0, nl + 1)) }
+                }
+                (nxt != nil) ifTrue {
+                    s = nxt get("text")
+                    (s startsWith("\r\n")) ifTrue { nxt set("text", s slice(2)) } ifFalse {
+                        (s startsWith("\n")) ifTrue { nxt set("text", s slice(1)) }
+                    }
+                }
+            }
+        }
+    }
+
+    _fail(tname, ln, msg) { raise("TemplateError: ${tname}:${ln}: ${msg}") }
+}
+
+// -- Parsing expressions -----------------------------------------------------
+
+TplExprParser = Object clone {
+    toks = nil
+    pos = 0
+    where = ""
+    engine = nil
+
+    init(src, where, engine) {
+        self where = where
+        self engine = engine
+        self toks = _lex(src)
+        self pos = 0
+    }
+
+    fail(msg) { raise("TemplateError: ${where}: ${msg}") }
+
+    _lex(s) {
+        out = []
+        n = s length
+        i = 0
+        { i < n } whileTrue {
+            c = s byteAt(i)
+            (c == ' ' || c == '\t' || c == '\n' || c == '\r') ifTrue {
+                i += 1
+                continue
+            }
+            (_identStart(c)) ifTrue {
+                j = i + 1
+                { j < n && _identChar(s byteAt(j)) } whileTrue { j += 1 }
+                out push(#{k: "name", v: s slice(i, j)})
+                i = j
+                continue
+            }
+            (c >= '0' && c <= '9') ifTrue {
+                j = i + 1
+                { j < n && _digit(s byteAt(j)) } whileTrue { j += 1 }
+                afterDot = out size > 0 && out last get("k") == "op" && out last get("v") == "."
+                isFloat = !afterDot && j + 1 < n && s byteAt(j) == '.' && _digit(s byteAt(j + 1))
+                isFloat ifTrue {
+                    j += 1
+                    { j < n && _digit(s byteAt(j)) } whileTrue { j += 1 }
+                    out push(#{k: "num", v: s slice(i, j) toFloat})
+                } ifFalse {
+                    out push(#{k: "num", v: s slice(i, j) toInt})
+                }
+                i = j
+                continue
+            }
+            (c == '"' || c == '\'') ifTrue {
+                parts = []
+                j = i + 1
+                closed = false
+                { j < n && !closed } whileTrue {
+                    d = s byteAt(j)
+                    (d == c) ifTrue { closed = true } ifFalse {
+                        (d == '\\' && j + 1 < n) ifTrue {
+                            e = s byteAt(j + 1)
+                            esc = (e == 'n') ifTrue { "\n" } ifFalse { (e == 't') ifTrue { "\t" } ifFalse { s slice(j + 1, j + 2) } }
+                            parts push(esc)
+                            j += 1
+                        } ifFalse { parts push(s slice(j, j + 1)) }
+                    }
+                    j += 1
+                }
+                closed ifFalse { fail("unclosed string") }
+                out push(#{k: "str", v: parts join("")})
+                i = j
+                continue
+            }
+            two = s slice(i, i + 2)
+            (two == "==" || two == "!=" || two == "<=" || two == ">=") ifTrue {
+                out push(#{k: "op", v: two})
+                i += 2
+                continue
+            }
+            one = s slice(i, i + 1)
+            ("<>+-*/%~|()[],.=" contains(one)) ifFalse { fail("unexpected '${one}'") }
+            out push(#{k: "op", v: one})
+            i += 1
+        }
+        out
+    }
+
+    _identStart(c) { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+    _identChar(c) { _identStart(c) || _digit(c) }
+    _digit(c) { c >= '0' && c <= '9' }
+
+    peek() { toks at(pos) ?? #{k: "end", v: ""} }
+    advance() {
+        t = peek
+        pos += 1
+        t
+    }
+    atEnd() { pos >= toks size }
+    isOp(v) { t = peek; t get("k") == "op" && t get("v") == v }
+    isName(v) { t = peek; t get("k") == "name" && t get("v") == v }
+
+    expectOp(v) {
+        (isOp(v)) ifFalse { fail("expected '${v}'" + _near) }
+        advance
+    }
+
+    expectName() {
+        t = peek
+        (t get("k") == "name") ifFalse { fail("expected a name" + _near) }
+        advance get("v")
+    }
+
+    _near() { atEnd ifTrue { " at the end" } ifFalse { " before '${peek get("v")}'" } }
+
+    finish() { atEnd ifFalse { fail("unexpected '${peek get("v")}'") } }
+
+    // A whole expression, with nothing after it
+    parseAll() {
+        atEnd ifTrue { fail("expected an expression") }
+        e = parseExpr
+        finish
+        e
+    }
+
+    parseExpr() { _or }
+
+    _or() {
+        l = _and
+        { isName("or") } whileTrue {
+            advance
+            l = TplBin new("or", l, _and)
+        }
+        l
+    }
+
+    _and() {
+        l = _not
+        { isName("and") } whileTrue {
+            advance
+            l = TplBin new("and", l, _not)
+        }
+        l
+    }
+
+    _not() {
+        isName("not") ifTrue {
+            advance
+            return TplNot new(_not)
+        }
+        _cmp
+    }
+
+    _cmp() {
+        l = _concat
+        t = peek
+        (t get("k") == "op" && ["==", "!=", "<", ">", "<=", ">="] contains(t get("v"))) ifTrue {
+            advance
+            return TplBin new(t get("v"), l, _concat)
+        }
+        isName("in") ifTrue {
+            advance
+            return TplBin new("in", l, _concat)
+        }
+        (isName("not") && (toks at(pos + 1) != nil) && toks at(pos + 1) get("v") == "in") ifTrue {
+            advance
+            advance
+            return TplBin new("not in", l, _concat)
+        }
+        l
+    }
+
+    _concat() {
+        l = _add
+        { isOp("~") } whileTrue {
+            advance
+            l = TplBin new("~", l, _add)
+        }
+        l
+    }
+
+    _add() {
+        l = _mul
+        { isOp("+") || isOp("-") } whileTrue {
+            op = advance get("v")
+            l = TplBin new(op, l, _mul)
+        }
+        l
+    }
+
+    _mul() {
+        l = _unary
+        { isOp("*") || isOp("/") || isOp("%") } whileTrue {
+            op = advance get("v")
+            l = TplBin new(op, l, _unary)
+        }
+        l
+    }
+
+    _unary() {
+        isOp("-") ifTrue {
+            advance
+            return TplNeg new(_unary)
+        }
+        _filtered
+    }
+
+    _filtered() {
+        e = _postfix
+        { isOp("|") } whileTrue {
+            advance
+            fn = expectName
+            (engine _filters has(fn)) ifFalse { fail("unknown filter '${fn}'") }
+            args = []
+            isOp("(") ifTrue {
+                advance
+                isOp(")") ifFalse {
+                    args push(parseExpr)
+                    { isOp(",") } whileTrue {
+                        advance
+                        args push(parseExpr)
+                    }
+                }
+                expectOp(")")
+            }
+            (args size > 4) ifTrue { fail("filter '${fn}' takes at most 4 arguments") }
+            e = TplFilter new(e, fn, args)
+        }
+        e
+    }
+
+    _postfix() {
+        e = _primary
+        { true } whileTrue {
+            isOp(".") ifTrue {
+                advance
+                t = advance
+                (t get("k") == "name" || t get("k") == "num") ifFalse { fail("expected a name after '.'") }
+                e = TplAttr new(e, TplLit new(t get("v")))
+                continue
+            }
+            isOp("[") ifTrue {
+                advance
+                k = parseExpr
+                expectOp("]")
+                e = TplAttr new(e, k)
+                continue
+            }
+            break
+        }
+        e
+    }
+
+    _primary() {
+        t = peek
+        k = t get("k")
+        v = t get("v")
+        (k == "num" || k == "str") ifTrue {
+            advance
+            return TplLit new(v)
+        }
+        (k == "name") ifTrue {
+            advance
+            (v == "true") ifTrue { return TplLit new(true) }
+            (v == "false") ifTrue { return TplLit new(false) }
+            (v == "nil" || v == "none") ifTrue { return TplLit new(nil) }
+            return TplVar new(v)
+        }
+        isOp("(") ifTrue {
+            advance
+            e = parseExpr
+            expectOp(")")
+            return e
+        }
+        isOp("[") ifTrue {
+            advance
+            elems = []
+            isOp("]") ifFalse {
+                elems push(parseExpr)
+                { isOp(",") } whileTrue {
+                    advance
+                    elems push(parseExpr)
+                }
+            }
+            expectOp("]")
+            return TplList new(elems)
+        }
+        fail("expected an expression" + _near)
+    }
+}
+
+// -- Parsing templates -------------------------------------------------------
+
+TplParser = Object clone {
+    toks = nil
+    pos = 0
+    tname = ""
+    engine = nil
+    tpl = nil
+
+    init(engine, tname, src) {
+        self engine = engine
+        self tname = tname
+        self toks = TplLexer tokens(src, tname, engine trimBlocks)
+        self pos = 0
+    }
+
+    parse() {
+        self tpl = TplTemplate clone
+        tpl name = tname
+        tpl engine = engine
+        tpl blocks = #{}
+        [nodes, end, endTok] = _body([], nil)
+        tpl body = nodes
+        tpl
+    }
+
+    _fail(ln, msg) { raise("TemplateError: ${tname}:${ln}: ${msg}") }
+
+    _expr(text, ln) { TplExprParser new(text, "${tname}:${ln}", engine) }
+
+    // [first word, the rest] of a tag's text
+    _split(text) {
+        n = text length
+        i = 0
+        { i < n && !(" \t\r\n" contains(text slice(i, i + 1))) } whileTrue { i += 1 }
+        [text slice(0, i), text slice(i) trim]
+    }
+
+    // Nodes up to one of the end tags in enders: [nodes, end tag, its token].
+    // opened says what is waiting for one, for the error if none comes.
+    _body(enders, opened) {
+        nodes = []
+        { pos < toks size } whileTrue {
+            t = toks at(pos)
+            pos += 1
+            kind = t get("kind")
+            ln = t get("line")
+            (kind == "text") ifTrue {
+                (t get("text") isEmpty) ifFalse { nodes push(TplText new(t get("text"))) }
+                continue
+            }
+            (kind == "comment") ifTrue { continue }
+            (kind == "var") ifTrue {
+                nodes push(TplOutput new(_expr(t get("text"), ln) parseAll, ln))
+                continue
+            }
+            [word, rest] = _split(t get("text"))
+            (enders contains(word)) ifTrue { return [nodes, word, t] }
+            (word == "if") ifTrue { nodes push(_if(rest, ln)); continue }
+            (word == "for") ifTrue { nodes push(_for(rest, ln)); continue }
+            (word == "set") ifTrue {
+                p = _expr(rest, ln)
+                target = p expectName
+                p expectOp("=")
+                nodes push(TplSet new(target, p parseAll, ln))
+                continue
+            }
+            (word == "include") ifTrue {
+                nodes push(TplInclude new(_expr(rest, ln) parseAll, ln))
+                continue
+            }
+            (word == "extends") ifTrue {
+                (tpl extendsExpr != nil) ifTrue { _fail(ln, "a template can extend only one other") }
+                tpl extendsExpr = _expr(rest, ln) parseAll
+                continue
+            }
+            (word == "block") ifTrue { nodes push(_block(rest, ln)); continue }
+            (word == "raw") ifTrue {
+                // the lexer made the raw text one text token, then endraw
+                [inner, end, endTok] = _body(["endraw"], "{% raw %} on line ${ln}")
+                inner each { |x| nodes push(x) }
+                continue
+            }
+            (word isEmpty) ifTrue { _fail(ln, "empty tag") }
+            ([ "endif", "elif", "else", "endfor", "empty", "endblock", "endraw" ] contains(word)) ifTrue {
+                _fail(ln, "unexpected {% ${word} %}")
+            }
+            _fail(ln, "unknown tag '${word}'")
+        }
+        (opened != nil) ifTrue { _fail(toks last get("line"), "${opened} is never closed") }
+        [nodes, nil, nil]
+    }
+
+    _if(rest, ln) {
+        branches = []
+        cond = _expr(rest, ln) parseAll
+        otherwise = nil
+        opened = "{% if %} on line ${ln}"
+        { true } whileTrue {
+            [nodes, end, endTok] = _body(["elif", "else", "endif"], opened)
+            branches push([cond, nodes])
+            (end == "endif") ifTrue { break }
+            (end == "elif") ifTrue {
+                [w, r] = _split(endTok get("text"))
+                cond = _expr(r, endTok get("line")) parseAll
+                continue
+            }
+            [nodes2, end2, tok2] = _body(["endif"], opened)
+            otherwise = nodes2
+            break
+        }
+        TplIf new(branches, otherwise, ln)
+    }
+
+    _for(rest, ln) {
+        p = _expr(rest, ln)
+        a = p expectName
+        b = nil
+        p isOp(",") ifTrue {
+            p advance
+            b = p expectName
+        }
+        (p isName("in")) ifFalse { p fail("expected 'in'") }
+        p advance
+        seq = p parseAll
+        opened = "{% for %} on line ${ln}"
+        [nodes, end, endTok] = _body(["empty", "else", "endfor"], opened)
+        emptyNodes = nil
+        (end != "endfor") ifTrue {
+            [nodes2, end2, tok2] = _body(["endfor"], opened)
+            emptyNodes = nodes2
+        }
+        TplFor new(a, b, seq, nodes, emptyNodes, ln)
+    }
+
+    _block(rest, ln) {
+        p = _expr(rest, ln)
+        bname = p expectName
+        p finish
+        (tpl blocks has(bname)) ifTrue { _fail(ln, "block '${bname}' is defined twice") }
+        node = TplBlock new(bname, [])
+        tpl blocks set(bname, node)
+        [nodes, end, endTok] = _body(["endblock"], "{% block ${bname} %} on line ${ln}")
+        [w, r] = _split(endTok get("text"))
+        (r isEmpty || r == bname) ifFalse {
+            _fail(endTok get("line"), "{% endblock ${r} %} closes block '${bname}'")
+        }
+        node body = nodes
+        node
+    }
+}
+
+// -- The engine --------------------------------------------------------------
+
+TemplateEngine = Object clone {
+    dir = nil           // where templates are read from, or nil
+    autoescape = true   // HTML-escape {{ }} output that isn't safe
+    strict = false      // an undefined variable is an error, not nil
+    trimBlocks = false  // drop the line a lone {% %} tag stands on
+    autoReload = false  // reread a template file when it changes
+    _cache = nil        // name -> TplTemplate
+    _sources = nil      // name -> source, for templates added in memory
+    _filters = nil      // name -> block
+    _globals = nil      // values every template sees
+
+    init(dir = nil) {
+        self dir = dir
+        self _cache = #{}
+        self _sources = #{}
+        self _filters = #{}
+        _filters merge(TplFilters)
+        self _globals = #{}
+    }
+
+    // A template kept in memory under a name (for include and extends too)
+    add(tname, source) {
+        _sources set(tname, source)
+        _cache remove(tname)
+        self
+    }
+
+    // A filter: block gets the value, then the filter's arguments (up to 4)
+    addFilter(fname, fn) {
+        _filters set(fname, fn)
+        self
+    }
+
+    // A value every template can read by name
+    addGlobal(gname, value) {
+        _globals set(gname, value)
+        self
+    }
+
+    // A template from source: send it render(data)
+    compile(source, tname = "<string>") { TplParser new(self, tname, source) parse }
+
+    // The compiled template with this name, from memory or the directory
+    load(tname) {
+        cached = _cache get(tname)
+        (cached != nil && !autoReload) ifTrue { return cached }
+        (_sources has(tname)) ifTrue {
+            (cached != nil) ifTrue { return cached }
+            t = compile(_sources get(tname), tname)
+            _cache set(tname, t)
+            return t
+        }
+        path = _path(tname)
+        (path != nil && File isFile(path)) ifFalse { raise("TemplateError: template '${tname}' not found") }
+        stamp = File modified(path)
+        (cached != nil && cached mtime == stamp) ifTrue { return cached }
+        t = compile(File read(path), tname)
+        t mtime = stamp
+        _cache set(tname, t)
+        t
+    }
+
+    // A template's path under dir; nil when there is no dir or the name
+    // would reach outside it
+    _path(tname) {
+        (dir == nil) ifTrue { return nil }
+        n = tname replace("\\", "/")
+        (n startsWith("/") || n contains(":")) ifTrue { return nil }
+        ((n split("/")) contains("..")) ifTrue { return nil }
+        dir + "/" + n
+    }
+
+    render(tname, data = nil) { _render(load(tname), data) }
+
+    renderString(source, data = nil) { _render(compile(source), data) }
+
+    // s HTML-escaped
+    escape(s) { TplUtil escape(TplUtil str(s)) }
+
+    // s marked as HTML that needs no escaping
+    safe(s) { TplSafe new(TplUtil str(s)) }
+
+    _render(tpl, data) {
+        (data != nil && data type != "Dict") ifTrue { raise("TemplateError: render data must be a Dict") }
+        st = TplState new(self)
+        st name = tpl name
+        scope = TplScope new(#{}, TplScope new(data ?? #{}, TplScope new(_globals, nil)))
+        try {
+            _renderInto(tpl, st, scope)
+        } catch { |e|
+            msg = e message
+            (msg startsWith("TemplateError: ")) ifTrue { raise(msg) }
+            raise("TemplateError: ${st name}:${st line}: ${msg}")
+        }
+        st out join("")
+    }
+
+    // Renders tpl, and the templates it extends, into st's output
+    _renderInto(tpl, st, scope) {
+        savedDepth = st depth
+        st depth = savedDepth + 1
+        (st depth > 50) ifTrue { st fail("templates nested too deeply (does one include or extend itself?)") }
+        savedBlocks = st blocks
+        savedName = st name
+        chains = #{}
+        t = tpl
+        { true } whileTrue {
+            t blocks each { |bname, node|
+                (chains has(bname)) ifFalse { chains set(bname, []) }
+                chains get(bname) push(node)
+            }
+            (t extendsExpr == nil) ifTrue { break }
+            st name = t name
+            parentName = TplUtil str(t extendsExpr eval(st, scope))
+            t = load(parentName)
+            st depth = st depth + 1
+            (st depth > 50) ifTrue { st fail("templates nested too deeply (does one extend itself?)") }
+        }
+        st blocks = chains
+        st name = t name
+        TplUtil run(t body, st, scope)
+        st blocks = savedBlocks
+        st name = savedName
+        st depth = savedDepth
+    }
+}

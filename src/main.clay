@@ -5,3 +5,4 @@
 import("web/http-server")
 import("web/router")
 import("web/orm")
+import("web/template")
