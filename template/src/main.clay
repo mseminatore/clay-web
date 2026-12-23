@@ -639,21 +639,51 @@ TplLexer = Object clone {
             (nxt != nil && nxt get("kind") != "text") ifTrue { nxt = nil }
             (t get("ltrim") && prev != nil) ifTrue { prev set("text", prev get("text") trimRight) }
             (t get("rtrim") && nxt != nil) ifTrue { nxt set("text", nxt get("text") trimLeft) }
-            (trimBlocks && t get("kind") != "var") ifTrue {
-                (prev != nil) ifTrue {
+        }
+        trimBlocks ifTrue { _trimLines(toks) }
+    }
+
+    // trimBlocks: a {% %} or {# #} tag alone on its line takes the line with
+    // it (its indentation and line end). Which tags are alone is decided on
+    // the text as it is, then the text tokens are cut.
+    _trimLines(toks) {
+        n = toks size
+        toks each { |t| (t get("kind") == "text") ifTrue {
+            t set("from", 0)
+            t set("to", t get("text") length)
+        } }
+        toks each { |t, k|
+            (t get("kind") == "tag" || t get("kind") == "comment") ifTrue {
+                prev = (k > 0) ifTrue { toks at(k - 1) } ifFalse { nil }
+                nxt = (k + 1 < n) ifTrue { toks at(k + 1) } ifFalse { nil }
+                // before: the line starts here, or only blanks since the last newline
+                cut = -1
+                (k == 0) ifTrue { cut = 0 }
+                (prev != nil && prev get("kind") == "text") ifTrue {
                     s = prev get("text")
                     nl = s lastIndexOf("\n")
-                    tail = s slice(nl + 1)
-                    ((nl >= 0 || k == 1) && (tail trim isEmpty)) ifTrue { prev set("text", s slice(0, nl + 1)) }
+                    ((nl >= 0 || k == 1) && ((s slice(nl + 1)) trim isEmpty)) ifTrue { cut = nl + 1 }
                 }
-                (nxt != nil) ifTrue {
+                // after: only blanks up to the line end, or to the end of the template
+                skip = -1
+                (k == n - 1) ifTrue { skip = 0 }
+                (nxt != nil && nxt get("kind") == "text") ifTrue {
                     s = nxt get("text")
-                    (s startsWith("\r\n")) ifTrue { nxt set("text", s slice(2)) } ifFalse {
-                        (s startsWith("\n")) ifTrue { nxt set("text", s slice(1)) }
-                    }
+                    nl = s indexOf("\n")
+                    (nl >= 0 && ((s slice(0, nl)) trim isEmpty)) ifTrue { skip = nl + 1 }
+                    (nl < 0 && k + 2 == n && s trim isEmpty) ifTrue { skip = s length }
+                }
+                (cut >= 0 && skip >= 0) ifTrue {
+                    (prev != nil && prev get("kind") == "text") ifTrue { prev set("to", cut) }
+                    (nxt != nil && nxt get("kind") == "text") ifTrue { nxt set("from", skip) }
                 }
             }
         }
+        toks each { |t| (t get("kind") == "text") ifTrue {
+            from = t get("from")
+            to = t get("to")
+            t set("text", (from < to) ifTrue { t get("text") slice(from, to) } ifFalse { "" })
+        } }
     }
 
     _fail(tname, ln, msg) { raise("TemplateError: ${tname}:${ln}: ${msg}") }
